@@ -3,58 +3,143 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-import hashlib, hmac, secrets, sqlite3, json
+from contextlib import contextmanager
+import hashlib, hmac, secrets, sqlite3, json, os
 import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DB = ROOT / "civicshield.db"
+STATIC_DIR = ROOT / "static"
+DATABASE_URL = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL")
+if DATABASE_URL and DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+if os.getenv("VERCEL") and not DATABASE_URL:
+    raise RuntimeError("Set DATABASE_URL or POSTGRES_URL to a persistent PostgreSQL database for Vercel.")
+CURRENT_TIMESTAMP_SQL = "CAST(CURRENT_TIMESTAMP AS TEXT)"
 app = FastAPI(title="CivicShield API", version="1.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
+if DATABASE_URL:
+    import psycopg
+    from psycopg.rows import dict_row
+
+    INTEGRITY_ERROR = psycopg.IntegrityError
+
+    class PostgresConnection:
+        def __init__(self):
+            self.connection = psycopg.connect(DATABASE_URL, row_factory=dict_row)
+
+        def __enter__(self):
+            self.connection.__enter__()
+            return self
+
+        def __exit__(self, exception_type, exception, traceback):
+            try:
+                return self.connection.__exit__(exception_type, exception, traceback)
+            finally:
+                self.connection.close()
+
+        def close(self):
+            self.connection.close()
+
+        def execute(self, query, params=()):
+            return self.connection.execute(query.replace("?", "%s"), params)
+
+        def executemany(self, query, params):
+            return self.connection.executemany(query.replace("?", "%s"), params)
+else:
+    INTEGRITY_ERROR = sqlite3.IntegrityError
+
+@contextmanager
 def conn():
-    c = sqlite3.connect(DB)
-    c.row_factory = sqlite3.Row
-    return c
+    if DATABASE_URL:
+        connection = PostgresConnection()
+    else:
+        connection = sqlite3.connect(DB)
+        connection.row_factory = sqlite3.Row
+    try:
+        with connection as database:
+            yield database
+    finally:
+        connection.close()
 
 def init_db():
     with conn() as c:
-        c.executescript("""
-        CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, password_hash TEXT, role TEXT);
-        CREATE TABLE IF NOT EXISTS applications(id TEXT PRIMARY KEY, name TEXT, constructor TEXT, zone TEXT, status TEXT, floors INTEGER, area INTEGER, address TEXT, updated TEXT);
-        CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, building TEXT, description TEXT, risk INTEGER, priority TEXT, status TEXT, created TEXT);
-        CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, actor TEXT, target TEXT, created TEXT);
-        CREATE TABLE IF NOT EXISTS application_documents(id INTEGER PRIMARY KEY AUTOINCREMENT, application_id TEXT, name TEXT, file_name TEXT, file_size INTEGER);
-        CREATE TABLE IF NOT EXISTS citizen_rewards(email TEXT PRIMARY KEY, points INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE IF NOT EXISTS reward_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT UNIQUE, email TEXT NOT NULL, points INTEGER NOT NULL, created TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS reward_vouchers(code TEXT PRIMARY KEY, email TEXT NOT NULL, service TEXT NOT NULL, points INTEGER NOT NULL, amount_rupees INTEGER NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL);
-        """)
-        user_columns = {row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()}
-        for column in ("company", "phone", "registration_number"):
-            if column not in user_columns:
-                c.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-        columns = {row["name"] for row in c.execute("PRAGMA table_info(applications)").fetchall()}
-        if "details_json" not in columns:
-            c.execute("ALTER TABLE applications ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'")
-        report_columns = {row["name"] for row in c.execute("PRAGMA table_info(reports)").fetchall()}
-        for column, definition in (
-            ("reporter_email", "TEXT NOT NULL DEFAULT ''"),
-            ("reward_points", "INTEGER NOT NULL DEFAULT 0"),
-            ("reward_issued", "INTEGER NOT NULL DEFAULT 0"),
-        ):
-            if column not in report_columns:
-                c.execute(f"ALTER TABLE reports ADD COLUMN {column} {definition}")
+        if DATABASE_URL:
+            schema = [
+                """CREATE TABLE IF NOT EXISTS users(
+                    id BIGSERIAL PRIMARY KEY, name TEXT, email TEXT UNIQUE, password_hash TEXT, role TEXT,
+                    company TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '',
+                    registration_number TEXT NOT NULL DEFAULT '')""",
+                """CREATE TABLE IF NOT EXISTS applications(
+                    id TEXT PRIMARY KEY, name TEXT, constructor TEXT, zone TEXT, status TEXT, floors INTEGER,
+                    area INTEGER, address TEXT, updated TEXT, details_json TEXT NOT NULL DEFAULT '{}')""",
+                """CREATE TABLE IF NOT EXISTS reports(
+                    id TEXT PRIMARY KEY, building TEXT, description TEXT, risk INTEGER, priority TEXT,
+                    status TEXT, created TEXT, reporter_email TEXT NOT NULL DEFAULT '',
+                    reward_points INTEGER NOT NULL DEFAULT 0, reward_issued INTEGER NOT NULL DEFAULT 0)""",
+                """CREATE TABLE IF NOT EXISTS audit(
+                    id BIGSERIAL PRIMARY KEY, action TEXT, actor TEXT, target TEXT, created TEXT)""",
+                """CREATE TABLE IF NOT EXISTS application_documents(
+                    id BIGSERIAL PRIMARY KEY, application_id TEXT, name TEXT, file_name TEXT, file_size INTEGER)""",
+                """CREATE TABLE IF NOT EXISTS citizen_rewards(
+                    email TEXT PRIMARY KEY, points INTEGER NOT NULL DEFAULT 0)""",
+                """CREATE TABLE IF NOT EXISTS reward_ledger(
+                    id BIGSERIAL PRIMARY KEY, report_id TEXT UNIQUE, email TEXT NOT NULL,
+                    points INTEGER NOT NULL, created TEXT NOT NULL)""",
+                """CREATE TABLE IF NOT EXISTS reward_vouchers(
+                    code TEXT PRIMARY KEY, email TEXT NOT NULL, service TEXT NOT NULL, points INTEGER NOT NULL,
+                    amount_rupees INTEGER NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL)""",
+                "CREATE TABLE IF NOT EXISTS counters(name TEXT PRIMARY KEY, value INTEGER NOT NULL)",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS company TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS registration_number TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE applications ADD COLUMN IF NOT EXISTS details_json TEXT NOT NULL DEFAULT '{}'",
+                "ALTER TABLE reports ADD COLUMN IF NOT EXISTS reporter_email TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE reports ADD COLUMN IF NOT EXISTS reward_points INTEGER NOT NULL DEFAULT 0",
+                "ALTER TABLE reports ADD COLUMN IF NOT EXISTS reward_issued INTEGER NOT NULL DEFAULT 0",
+            ]
+            for statement in schema:
+                c.execute(statement)
+        else:
+            c.executescript("""
+            CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, name TEXT, email TEXT UNIQUE, password_hash TEXT, role TEXT);
+            CREATE TABLE IF NOT EXISTS applications(id TEXT PRIMARY KEY, name TEXT, constructor TEXT, zone TEXT, status TEXT, floors INTEGER, area INTEGER, address TEXT, updated TEXT);
+            CREATE TABLE IF NOT EXISTS reports(id TEXT PRIMARY KEY, building TEXT, description TEXT, risk INTEGER, priority TEXT, status TEXT, created TEXT);
+            CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT, actor TEXT, target TEXT, created TEXT);
+            CREATE TABLE IF NOT EXISTS application_documents(id INTEGER PRIMARY KEY AUTOINCREMENT, application_id TEXT, name TEXT, file_name TEXT, file_size INTEGER);
+            CREATE TABLE IF NOT EXISTS citizen_rewards(email TEXT PRIMARY KEY, points INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS reward_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, report_id TEXT UNIQUE, email TEXT NOT NULL, points INTEGER NOT NULL, created TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS reward_vouchers(code TEXT PRIMARY KEY, email TEXT NOT NULL, service TEXT NOT NULL, points INTEGER NOT NULL, amount_rupees INTEGER NOT NULL, status TEXT NOT NULL, created TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS counters(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
+            """)
+            user_columns = {row["name"] for row in c.execute("PRAGMA table_info(users)").fetchall()}
+            for column in ("company", "phone", "registration_number"):
+                if column not in user_columns:
+                    c.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
+            columns = {row["name"] for row in c.execute("PRAGMA table_info(applications)").fetchall()}
+            if "details_json" not in columns:
+                c.execute("ALTER TABLE applications ADD COLUMN details_json TEXT NOT NULL DEFAULT '{}'")
+            report_columns = {row["name"] for row in c.execute("PRAGMA table_info(reports)").fetchall()}
+            for column, definition in (
+                ("reporter_email", "TEXT NOT NULL DEFAULT ''"),
+                ("reward_points", "INTEGER NOT NULL DEFAULT 0"),
+                ("reward_issued", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in report_columns:
+                    c.execute(f"ALTER TABLE reports ADD COLUMN {column} {definition}")
         c.execute("UPDATE users SET company=name WHERE company='' AND role='constructor'")
-        if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        if c.execute("SELECT COUNT(*) AS count FROM users").fetchone()["count"] == 0:
             users = [
                 ("Arjun Mehta","inspector@civicshield.gov","inspector","inspector","","",""),
                 ("ABC Builders","builder@greenbuild.com","builder","constructor","ABC Builders","",""),
                 ("Citizen","citizen@example.com","citizen","public","","",""),
             ]
-            c.executemany("INSERT INTO users(name,email,password_hash,role,company,phone,registration_number) VALUES(?,?,?,?,?,?,?)",
+            c.executemany("INSERT INTO users(name,email,password_hash,role,company,phone,registration_number) VALUES(?,?,?,?,?,?,?) ON CONFLICT(email) DO NOTHING",
                 [(n,e,hashlib.sha256(p.encode()).hexdigest(),r,company,phone,registration)
                  for n,e,p,r,company,phone,registration in users])
-        if c.execute("SELECT COUNT(*) FROM applications").fetchone()[0] == 0:
+        if c.execute("SELECT COUNT(*) AS count FROM applications").fetchone()["count"] == 0:
             sample_applications = [
                 ("CS-2026-1842","Green Residency","ABC Builders","Zone 4","Under Review",4,8500,"Lakeview Road, Ward 12","04 Dec 2026",{"surveyNumber":"74/14","plotNumber":"Plot 18A"}),
                 ("CS-2026-1838","Sanjay Heights","UrbanAxis Ltd.","Zone 2","Submitted",6,11200,"Central Avenue, Ward 6","03 Dec 2026",{"surveyNumber":"22/6B","plotNumber":"Plot 22B"}),
@@ -62,7 +147,7 @@ def init_db():
                 ("CS-2026-1804","Cedar Business Park","Cedar Infra","Zone 7","Approved",8,24000,"Market Road, Ward 19","01 Dec 2026",{"surveyNumber":"19/7A","plotNumber":"Plot 7A"}),
             ]
             c.executemany(
-                "INSERT INTO applications(id,name,constructor,zone,status,floors,area,address,updated,details_json) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO applications(id,name,constructor,zone,status,floors,area,address,updated,details_json) VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING",
                 [(row[0],*row[1:9],json.dumps(row[9])) for row in sample_applications])
         sample_survey_numbers = {
             "CS-2026-1842": {"surveyNumber":"74/14","plotNumber":"Plot 18A"},
@@ -82,13 +167,22 @@ def init_db():
         ):
             c.execute("UPDATE applications SET updated=? WHERE id=? AND updated=?",
                       (new_date, application_id, old_date))
-        if c.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 0:
-            c.executemany("INSERT INTO reports(id,building,description,risk,priority,status,created) VALUES(?,?,?,?,?,?,?)", [
+        if c.execute("SELECT COUNT(*) AS count FROM reports").fetchone()["count"] == 0:
+            c.executemany("INSERT INTO reports(id,building,description,risk,priority,status,created) VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING", [
                 ("RPT-7781","Green Residency","Possible additional structure observed near the east elevation.",84,"High","New","04 Dec 2026"),
                 ("RPT-7712","Cedar Business Park","Dust and debris blocking the public drain.",58,"Medium","Under Review","03 Dec 2026"),
             ])
         c.execute("UPDATE reports SET created='04 Dec 2026' WHERE id='RPT-7781' AND created='12 Dec 2026'")
         c.execute("UPDATE reports SET created='03 Dec 2026' WHERE id='RPT-7712' AND created='10 Dec 2026'")
+        application_ids = c.execute("SELECT id FROM applications WHERE id LIKE 'CS-2026-%'").fetchall()
+        application_sequence = max(
+            [int(row["id"].rsplit("-", 1)[-1]) for row in application_ids] or [1842])
+        report_ids = c.execute("SELECT id FROM reports WHERE id LIKE 'RPT-%'").fetchall()
+        report_sequence = max([int(row["id"].rsplit("-", 1)[-1]) for row in report_ids] or [7781])
+        c.execute("INSERT INTO counters(name,value) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
+                  ("application", application_sequence))
+        c.execute("INSERT INTO counters(name,value) VALUES(?,?) ON CONFLICT(name) DO NOTHING",
+                  ("report", report_sequence))
 
 init_db()
 
@@ -159,9 +253,9 @@ def register(data: Registration):
                 "INSERT INTO users(name,email,password_hash,role,company,phone,registration_number) VALUES(?,?,?,'constructor',?,?,?)",
                 (data.name.strip() or data.company.strip(),data.email,password_hash,
                  data.company.strip(),data.phone.strip(),data.registration_number.strip()))
-        except sqlite3.IntegrityError:
+        except INTEGRITY_ERROR:
             raise HTTPException(409, "An account with this email already exists")
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   ("Constructor account registered",data.company,data.email))
     return {"ok":True,"name":data.name.strip() or data.company.strip(),"company":data.company.strip(),
             "role":"constructor","email":data.email}
@@ -201,18 +295,21 @@ def create_constructor_application(data: ApplicationSubmission):
     if data.floors < 1 or data.area < 1:
         raise HTTPException(422, "Floors and building area must be positive")
     with conn() as c:
-        ids = c.execute("SELECT id FROM applications WHERE id LIKE 'CS-2026-%'").fetchall()
-        sequence = max([int(row["id"].rsplit("-", 1)[-1]) for row in ids] or [1842])
-        application_id = f"CS-2026-{sequence + 1}"
+        sequence_row = c.execute(
+            "UPDATE counters SET value=value+1 WHERE name='application' RETURNING value").fetchone()
+        if not sequence_row:
+            raise RuntimeError("Application ID counter is not initialized.")
+        sequence = sequence_row["value"]
+        application_id = f"CS-2026-{sequence}"
         c.execute(
-            "INSERT INTO applications(id,name,constructor,zone,status,floors,area,address,updated,details_json) VALUES(?,?,?,?,?,?,?,?,datetime('now'),?)",
+            f"INSERT INTO applications(id,name,constructor,zone,status,floors,area,address,updated,details_json) VALUES(?,?,?,?,?,?,?,?,{CURRENT_TIMESTAMP_SQL},?)",
             (application_id, data.name.strip(), data.constructor, data.zone, "Draft",
              data.floors, data.area, data.address, json.dumps(data.details)))
         c.executemany(
             "INSERT INTO application_documents(application_id,name,file_name,file_size) VALUES(?,?,?,?)",
             [(application_id, doc.get("name", "Supporting document"), doc.get("fileName", ""),
               doc.get("size", 0)) for doc in data.documents])
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   ("Draft created", data.constructor, application_id))
     return {"ok": True, "id": application_id, "status": "Draft"}
 
@@ -225,7 +322,7 @@ def update_constructor_application(application_id: str, data: ApplicationSubmiss
         if row["status"] not in {"Draft", "Correction Required"}:
             raise HTTPException(409, "Only draft or correction-required applications can be edited")
         c.execute(
-            "UPDATE applications SET name=?,zone=?,floors=?,area=?,address=?,details_json=?,updated=datetime('now') WHERE id=?",
+            f"UPDATE applications SET name=?,zone=?,floors=?,area=?,address=?,details_json=?,updated={CURRENT_TIMESTAMP_SQL} WHERE id=?",
             (data.name.strip(), data.zone, data.floors, data.area, data.address,
              json.dumps(data.details), application_id))
         c.execute("DELETE FROM application_documents WHERE application_id=?", (application_id,))
@@ -254,9 +351,9 @@ def submit_constructor_application(application_id: str):
         row = c.execute("SELECT id FROM applications WHERE id=?", (application_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Application not found")
-        c.execute("UPDATE applications SET status='Under Review',updated=datetime('now') WHERE id=?",
+        c.execute(f"UPDATE applications SET status='Under Review',updated={CURRENT_TIMESTAMP_SQL} WHERE id=?",
                   (application_id,))
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   ("Application submitted", "ABC Builders", application_id))
     return {"ok": True, "id": application_id, "status": "Under Review"}
 
@@ -277,9 +374,9 @@ def decision(application_id: str, data: Decision):
         row = c.execute("SELECT id FROM applications WHERE id=?", (application_id,)).fetchone()
         if not row:
             raise HTTPException(404, "Application not found")
-        c.execute("UPDATE applications SET status=?,updated=datetime('now') WHERE id=?",
+        c.execute(f"UPDATE applications SET status=?,updated={CURRENT_TIMESTAMP_SQL} WHERE id=?",
                   (allowed[data.decision], application_id))
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                    (data.decision,data.actor,application_id))
     return {"ok": True, "status": allowed[data.decision]}
 
@@ -320,13 +417,16 @@ def create_report(data: PublicReport):
     if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", reporter_email):
         raise HTTPException(422, "A valid email is required to receive verified-report credits")
     with conn() as c:
-        ids = c.execute("SELECT id FROM reports WHERE id LIKE 'RPT-%'").fetchall()
-        sequence = max([int(row["id"].rsplit("-", 1)[-1]) for row in ids] or [7781])
-        report_id = f"RPT-{sequence + 1}"
+        sequence_row = c.execute(
+            "UPDATE counters SET value=value+1 WHERE name='report' RETURNING value").fetchone()
+        if not sequence_row:
+            raise RuntimeError("Report ID counter is not initialized.")
+        sequence = sequence_row["value"]
+        report_id = f"RPT-{sequence}"
         c.execute(
-            "INSERT INTO reports(id,building,description,risk,priority,status,created,reporter_email) VALUES(?,?,?,?,?,?,datetime('now'),?)",
+            f"INSERT INTO reports(id,building,description,risk,priority,status,created,reporter_email) VALUES(?,?,?,?,?,?,{CURRENT_TIMESTAMP_SQL},?)",
             (report_id,data.building.strip(),data.description.strip(),84,"High","New",reporter_email))
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   ("Citizen report received", "Public", report_id))
     return {"id": report_id, "risk":84, "priority":"High",
             "message":"Potential issue detected — inspector verification required.",
@@ -354,11 +454,11 @@ def decide_report(report_id: str, data: ReportDecision):
             c.execute(
                 "INSERT INTO citizen_rewards(email,points) VALUES(?,?) ON CONFLICT(email) DO UPDATE SET points=points+excluded.points",
                 (email,points_awarded))
-            c.execute("INSERT INTO reward_ledger(report_id,email,points,created) VALUES(?,?,?,datetime('now'))",
+            c.execute(f"INSERT INTO reward_ledger(report_id,email,points,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                       (report_id,email,points_awarded))
             c.execute("UPDATE reports SET reward_issued=1,reward_points=? WHERE id=?",
                       (points_awarded,report_id))
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   (data.status, data.actor, report_id))
         balance_row = c.execute("SELECT points FROM citizen_rewards WHERE email=?",
                                  (row["reporter_email"],)).fetchone() if row["reporter_email"] else None
@@ -404,9 +504,9 @@ def redeem_reward(email: str, data: VoucherRedemption):
             raise HTTPException(409,"Not enough points for this voucher")
         amount_rupees = data.points // 10
         c.execute(
-            "INSERT INTO reward_vouchers(code,email,service,points,amount_rupees,status,created) VALUES(?,?,?,?,?,'Available',datetime('now'))",
+            f"INSERT INTO reward_vouchers(code,email,service,points,amount_rupees,status,created) VALUES(?,?,?,?,?,'Available',{CURRENT_TIMESTAMP_SQL})",
             (code,email,data.service,data.points,amount_rupees))
-        c.execute("INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,datetime('now'))",
+        c.execute(f"INSERT INTO audit(action,actor,target,created) VALUES(?,?,?,{CURRENT_TIMESTAMP_SQL})",
                   ("Utility voucher issued",email,code))
         balance = c.execute("SELECT points FROM citizen_rewards WHERE email=?",(email,)).fetchone()["points"]
     return {"ok":True,"code":code,"service":data.service,"points":data.points,
@@ -418,4 +518,4 @@ def audit():
     with conn() as c:
         return [dict(r) for r in c.execute("SELECT * FROM audit ORDER BY id DESC LIMIT 50").fetchall()]
 
-app.mount("/", StaticFiles(directory=str(ROOT), html=True), name="static")
+app.mount("/", StaticFiles(directory=str(STATIC_DIR), html=True), name="static")
